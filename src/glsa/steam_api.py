@@ -72,8 +72,14 @@ def _get_wishlist_official(api_key: str, steam_id: str) -> dict[int, str]:
 
 
 def get_steam_app_list(cache_dir: str, api_key: str = "") -> dict[str, list[int]]:
-    """Return {normalized_name: [app_ids]} for all Steam apps. Cached locally."""
-    cache_path = Path(cache_dir) / "steam_apps.json"
+    """Return {original_name: [app_ids]} for all Steam apps. Cached locally.
+
+    Original casing is preserved (e.g. "BioShock", "StarOS") so the matcher can
+    derive camelCase boundary signals. Apps that share a case-insensitive name
+    are merged under the first-seen original spelling.
+    """
+    # v2 cache: original-case names. v1 used pre-lowercased keys.
+    cache_path = Path(cache_dir) / "steam_apps_v2.json"
     cache_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Use cache if fresh
@@ -115,16 +121,22 @@ def get_steam_app_list(cache_dir: str, api_key: str = "") -> dict[str, list[int]
             last_appid = batch[-1]["appid"]
             log.debug("Fetched %d apps so far...", len(apps))
 
-    # Build normalized name -> [app_ids] mapping
+    # Build original-name -> [app_ids] mapping. Dedup by lowercased name so
+    # apps with the same name modulo casing are grouped, but preserve the
+    # first-seen original spelling as the key.
     app_map: dict[str, list[int]] = {}
+    lower_to_key: dict[str, str] = {}
     for app in apps:
         name = app.get("name", "").strip()
         if not name:
             continue
-        normalized = name.lower()
-        if normalized not in app_map:
-            app_map[normalized] = []
-        app_map[normalized].append(app["appid"])
+        lowered = name.lower()
+        key = lower_to_key.get(lowered)
+        if key is None:
+            key = name
+            lower_to_key[lowered] = key
+            app_map[key] = []
+        app_map[key].append(app["appid"])
 
     # Cache it
     with open(cache_path, "w") as f:

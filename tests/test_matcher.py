@@ -88,37 +88,41 @@ class TestExtractSequelNumber:
     def test_trailing_9(self):
         assert _extract_sequel_number("Game 9") == "9"
 
-    def test_roman_ii(self):
-        assert _extract_sequel_number("Borderlands II") == "ii"
+    def test_roman_ii_canonicalized_to_arabic(self):
+        assert _extract_sequel_number("Borderlands II") == "2"
 
-    def test_roman_iii(self):
-        assert _extract_sequel_number("Dark Souls III") == "iii"
+    def test_roman_iii_canonicalized_to_arabic(self):
+        assert _extract_sequel_number("Dark Souls III") == "3"
 
-    def test_roman_iv(self):
-        assert _extract_sequel_number("Fallout IV") == "iv"
+    def test_roman_iv_canonicalized_to_arabic(self):
+        assert _extract_sequel_number("Fallout IV") == "4"
 
-    def test_roman_v(self):
-        assert _extract_sequel_number("Final Fantasy V") == "v"
+    def test_roman_v_canonicalized_to_arabic(self):
+        assert _extract_sequel_number("Final Fantasy V") == "5"
 
-    def test_roman_vi(self):
-        assert _extract_sequel_number("Final Fantasy VI") == "vi"
+    def test_roman_vi_canonicalized_to_arabic(self):
+        assert _extract_sequel_number("Final Fantasy VI") == "6"
 
-    def test_roman_vii(self):
-        assert _extract_sequel_number("Final Fantasy VII") == "vii"
+    def test_roman_vii_canonicalized_to_arabic(self):
+        assert _extract_sequel_number("Final Fantasy VII") == "7"
 
-    def test_roman_viii(self):
-        assert _extract_sequel_number("Final Fantasy VIII") == "viii"
+    def test_roman_viii_canonicalized_to_arabic(self):
+        assert _extract_sequel_number("Final Fantasy VIII") == "8"
 
-    def test_roman_ix(self):
-        assert _extract_sequel_number("Final Fantasy IX") == "ix"
+    def test_roman_ix_canonicalized_to_arabic(self):
+        assert _extract_sequel_number("Final Fantasy IX") == "9"
 
-    def test_roman_x(self):
-        assert _extract_sequel_number("Final Fantasy X") == "x"
+    def test_roman_x_canonicalized_to_arabic(self):
+        assert _extract_sequel_number("Final Fantasy X") == "10"
 
-    def test_case_insensitive_roman(self):
-        # Returns lowercase
-        assert _extract_sequel_number("Final Fantasy VII") == "vii"
-        assert _extract_sequel_number("Final Fantasy vii") == "vii"
+    def test_case_insensitive_roman_canonicalized(self):
+        assert _extract_sequel_number("Final Fantasy VII") == "7"
+        assert _extract_sequel_number("Final Fantasy vii") == "7"
+
+    def test_arabic_and_roman_compare_equal(self):
+        """The whole point of canonicalization: VII and 7 must be equal."""
+        assert _extract_sequel_number("Final Fantasy VII") == _extract_sequel_number("Final Fantasy 7")
+        assert _extract_sequel_number("Dark Souls III") == _extract_sequel_number("Dark Souls 3")
 
     def test_no_sequel_indicator(self):
         assert _extract_sequel_number("Monument Valley") is None
@@ -525,3 +529,208 @@ class TestMatchGamesThreshold:
         results = match_games(["Celeste"], apps, threshold=99)
         assert results[0].matched is False
         assert results[0].score > 0
+
+
+# ---------------------------------------------------------------------------
+# match_games — short-name threshold floor
+# ---------------------------------------------------------------------------
+
+class TestMatchGamesShortName:
+    """Names whose normalized form is <=6 chars must clear a higher bar (92).
+
+    Token-sort ratio inflates over short strings: a single-char diff between
+    5-char strings reads as ~91%, which historically false-positive matched
+    Saros (PS5-only) to StarOS (Steam)."""
+
+    def test_saros_does_not_match_staros(self):
+        """The reported false positive: Saros (5 chars) vs StarOS (6 chars).
+        Raw token_sort_ratio is ~91, but the short-name floor blocks it."""
+        apps = _apps(("StarOS", 999999))
+        results = match_games(["Saros"], apps, threshold=85)
+        assert results[0].matched is False
+
+    def test_short_name_exact_match_still_works(self):
+        """Exact matches (score=100) clear even the bumped threshold."""
+        apps = _apps(("Doom", 379720))
+        results = match_games(["Doom"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_long_name_at_85_still_matches(self):
+        """Names longer than the short-name threshold still use the caller's threshold."""
+        apps = _apps(("the witcher 3 wild hunt", 292030))
+        results = match_games(["The Witcher 3 Wild Hund"], apps, threshold=85)  # one-char typo
+        # 23-char string with one char diff scores well above 85
+        assert results[0].matched is True
+
+    def test_short_name_below_92_blocked_even_when_above_caller_threshold(self):
+        """Caller passes threshold=85, but short-name floor of 92 still applies."""
+        apps = _apps(("celestz", 1))  # 7 chars, but we want to test short side
+        results = match_games(["Celest"], apps, threshold=85)  # 6 chars - in short range
+        # token_sort_ratio("celest", "celestz") ~ 92, right at the boundary
+        # Just verify the floor is enforced — exact behavior depends on rapidfuzz
+        # We mainly check that it's not below the floor scoring-wise
+        if results[0].matched:
+            assert results[0].score >= 92
+
+
+# ---------------------------------------------------------------------------
+# match_games — camelCase boundary handling (StarOS / BioShock pattern)
+# ---------------------------------------------------------------------------
+
+class TestMatchGamesCamelCase:
+    """Steam ships titles with publisher stylization (BioShock, LittleBigPlanet);
+    Backloggd typically flattens (Bioshock). The matcher generates a camel-split
+    variant alongside the standard normalize so both spellings cross-match."""
+
+    def test_bioshock_flat_matches_steam_camel(self):
+        """Backloggd 'Bioshock' must match Steam 'BioShock'."""
+        apps = _apps(("BioShock", 7670))
+        results = match_games(["Bioshock"], apps, threshold=85)
+        assert results[0].matched is True
+        assert results[0].steam_app_id == 7670
+
+    def test_bioshock_camel_matches_steam_flat(self):
+        """The reverse: Backloggd 'BioShock' must match Steam 'Bioshock'."""
+        apps = _apps(("bioshock", 7670))
+        results = match_games(["BioShock"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_littlebigplanet_flat_matches_camel(self):
+        """LittleBigPlanet flat-cased on one side, camel on the other."""
+        apps = _apps(("LittleBigPlanet", 1))
+        results = match_games(["Littlebigplanet"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_starcraft_camel_preserves_match(self):
+        """StarCraft/Starcraft cross-match — camel-split on Steam side reaches
+        the flattened Backloggd spelling."""
+        apps = _apps(("StarCraft", 2))
+        results = match_games(["Starcraft"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_camel_split_does_not_create_false_positive_for_saros(self):
+        """The Saros/StarOS case combined with camel-split: even with the camel
+        variant 'star os' generated, Saros must not match because:
+        - 'saros' vs 'staros' is blocked by the short-name threshold
+        - 'saros' vs 'star os' scores too low under token_sort_ratio"""
+        apps = _apps(("StarOS", 999999))
+        results = match_games(["Saros"], apps, threshold=85)
+        assert results[0].matched is False
+
+
+# ---------------------------------------------------------------------------
+# match_games — ampersand and HTML entity handling
+# ---------------------------------------------------------------------------
+
+class TestMatchGamesAmpersand:
+    def test_ampersand_matches_and(self):
+        """'Ratchet & Clank' (Backloggd) should match 'Ratchet and Clank' (Steam)."""
+        apps = _apps(("Ratchet and Clank", 1))
+        results = match_games(["Ratchet & Clank"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_and_matches_ampersand(self):
+        """And the reverse direction."""
+        apps = _apps(("Sam & Max Save the World", 1))
+        results = match_games(["Sam and Max Save the World"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_html_entity_amp_decoded(self):
+        """Steam sometimes ships '&amp;' verbatim — decode before matching."""
+        apps = _apps(("Sam &amp; Max", 1))
+        results = match_games(["Sam & Max"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_html_entity_trade_stripped(self):
+        """'BioShock&trade;' decodes to 'BioShock™' then strips to 'bioshock'."""
+        apps = _apps(("BioShock&trade;", 7670))
+        results = match_games(["BioShock"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_spaced_and_unspaced_ampersand_stay_distinct(self):
+        """'Slice & Dice' and 'Slice&Dice' are deliberately different games on
+        Steam. Spacing around & is the distinguishing signal — must not collapse."""
+        from glsa.matcher import _normalize
+        spaced = _normalize("Slice & Dice")
+        unspaced = _normalize("Slice&Dice")
+        assert spaced == "slice and dice"
+        assert unspaced == "slice dice"
+        assert spaced != unspaced
+
+    def test_unspaced_ampersand_does_not_match_spaced(self):
+        """Backloggd 'Slice & Dice' must NOT match Steam 'Slice&Dice'."""
+        apps = _apps(("Slice&Dice", 1818120))
+        results = match_games(["Slice & Dice"], apps, threshold=85)
+        assert results[0].matched is False
+
+    def test_unspaced_ampersand_matches_unspaced(self):
+        """Same-spelling on both sides still matches (no regression)."""
+        apps = _apps(("Slice&Dice", 1818120))
+        results = match_games(["Slice&Dice"], apps, threshold=85)
+        assert results[0].matched is True
+
+
+# ---------------------------------------------------------------------------
+# match_games — Roman ↔ Arabic numeral equivalence
+# ---------------------------------------------------------------------------
+
+class TestMatchGamesRomanArabic:
+    """The sequel-mismatch guard treats VII and 7 as equivalent so titles
+    spelled either way cross-match."""
+
+    def test_roman_vii_matches_arabic_7(self):
+        """'Final Fantasy VII' (Backloggd) matches 'Final Fantasy 7' (Steam)."""
+        apps = _apps(("final fantasy 7", 1))
+        results = match_games(["Final Fantasy VII"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_arabic_7_matches_roman_vii(self):
+        """The reverse: '...7' on Backloggd matches '...VII' on Steam."""
+        apps = _apps(("Final Fantasy VII", 1))
+        results = match_games(["Final Fantasy 7"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_roman_iii_matches_arabic_3_with_distractors(self):
+        """Dark Souls III (BG) should pick the Arabic '3' Steam entry, not II."""
+        apps = _apps(
+            ("Dark Souls", 570940),
+            ("Dark Souls 2", 236430),
+            ("Dark Souls 3", 374320),
+        )
+        results = match_games(["Dark Souls III"], apps, threshold=85)
+        assert results[0].matched is True
+        assert results[0].steam_app_id == 374320
+
+    def test_vi_does_not_match_7(self):
+        """Roman VI must not collapse to 7 — canonicalization is exact."""
+        apps = _apps(("Final Fantasy 7", 1))
+        results = match_games(["Final Fantasy VI"], apps, threshold=85)
+        assert results[0].matched is False
+
+
+# ---------------------------------------------------------------------------
+# match_games — single-letter token compaction (acronym titles)
+# ---------------------------------------------------------------------------
+
+class TestMatchGamesAcronyms:
+    """Titles like F.E.A.R. and S.T.A.L.K.E.R. flatten to space-separated
+    single letters after punctuation stripping. Compaction recovers them."""
+
+    def test_fear_with_periods_matches_fear_flat(self):
+        """'F.E.A.R.' should match 'FEAR'."""
+        apps = _apps(("FEAR", 21090))
+        results = match_games(["F.E.A.R."], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_stalker_with_periods_matches_stalker_flat(self):
+        apps = _apps(("STALKER Shadow of Chernobyl", 1))
+        results = match_games(["S.T.A.L.K.E.R. Shadow of Chernobyl"], apps, threshold=85)
+        assert results[0].matched is True
+
+    def test_two_letter_acronym_not_compacted(self):
+        """The 3-letter minimum prevents over-compaction.
+        '2D Platformer' has no consecutive single letters — should pass through."""
+        from glsa.matcher import _normalize
+        # "2D" stays as "2d" (digit + letter, single token)
+        # No single-letter run, so no compaction
+        assert _normalize("2D Platformer") == "2d platformer"

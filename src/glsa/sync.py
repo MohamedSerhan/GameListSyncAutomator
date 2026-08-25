@@ -110,8 +110,8 @@ def compute_sync_plan(config: Config, interactive: bool = True, snapshot: Snapsh
                 scraped[status] = []
     except BackloggdChallengeError as e:
         console.print(
-            f"[yellow]Backloggd blocked httpx with an anti-bot challenge "
-            f"(Bunny Shield). Falling back to Playwright...[/]"
+            f"[yellow]Backloggd blocked httpx with an anti-bot challenge. "
+            f"Falling back to Playwright...[/]"
         )
         log.debug("Challenge details: %s", e)
         from .backloggd_browser import scrape_games as _pw_scrape
@@ -168,7 +168,7 @@ def compute_sync_plan(config: Config, interactive: bool = True, snapshot: Snapsh
     total_to_match = len(wishlist_names) + len(done_names)
     console.print(f"[bold]Matching[/] ({total_to_match} games)")
     with Progress(
-        SpinnerColumn(),
+        SpinnerColumn(spinner_name="line"),
         TextColumn("{task.description}"),
         BarColumn(),
         MofNCompleteColumn(),

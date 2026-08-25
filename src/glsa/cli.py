@@ -365,6 +365,56 @@ def match(name: str) -> None:
         console.print(f"[yellow]Best match:[/] {r.steam_name} (score: {r.score}, below threshold {config.match_threshold})")
 
 
+@main.command(name="toggle-wishlist", hidden=True)
+@click.argument("game_name")
+@click.option("--action", type=click.Choice(["add", "remove"]), required=True,
+              help="add = ensure on wishlist, remove = ensure off wishlist")
+def toggle_wishlist(game_name: str, action: str) -> None:
+    """Debug: run the Backloggd wishlist API on a single game.
+
+    Uses the same Playwright + /log/ POST path as sync, so you can iterate
+    on that code without running a full sync.
+    """
+    from .backloggd_browser import (
+        _launch_context,
+        _login,
+        _is_logged_in,
+        _read_csrf_token,
+        _set_wishlist_state,
+        _wait_for_challenge_clear,
+        BASE_URL,
+        PAGE_TIMEOUT_MS,
+    )
+
+    config = load_config()
+
+    async def _run() -> str:
+        pw, context = await _launch_context(
+            config.backloggd_browser_data_dir, headless=False
+        )
+        try:
+            page = await context.new_page()
+            await page.goto(BASE_URL, timeout=PAGE_TIMEOUT_MS)
+            await _wait_for_challenge_clear(page)
+            await page.wait_for_load_state("domcontentloaded")
+            if not await _is_logged_in(page):
+                await _login(page, config.backloggd_username, config.backloggd_password)
+
+            csrf_token = await _read_csrf_token(page)
+            console.print(f"[dim]CSRF token: {csrf_token[:16]}…[/]")
+
+            return await _set_wishlist_state(
+                page, game_name, desired=(action == "add"), csrf_token=csrf_token
+            )
+        finally:
+            await context.close()
+            await pw.stop()
+
+    result = asyncio.run(_run())
+    color = "green" if result in ("added", "removed", "already", "not_on_wishlist") else "red"
+    console.print(f"[{color}]Result: {result}[/]")
+
+
 @main.command()
 @click.option("--time", "-t", default="09:00", help="Daily run time in HH:MM (24h). Default: 09:00")
 def schedule(time: str) -> None:
