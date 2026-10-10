@@ -1,5 +1,7 @@
 import logging
+import re
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -32,20 +34,84 @@ class BackloggdChallengeError(RuntimeError):
 def _find_next_page_href(soup: BeautifulSoup, next_page: int) -> str | None:
     """Return the href for Backloggd's next page link, if one is present.
 
-    Backloggd used to render pagination inside ``nav.pagy``. It now renders a
-    generic Bootstrap-style ``Next`` button, e.g. ``<a ...?page=2>Next</a>``.
-    Match by the target page number instead of by container markup so either
-    version is followed.
+    Support legacy ``nav.pagy`` / Next links and v1.18 lazy Turbo frames.
+    Match the exact query parameter so page=20 does not match page=2.
     """
-    target = f"page={next_page}"
-    for link in soup.find_all("a", href=True):
-        href = link.get("href", "")
-        if target not in href:
+    frame = soup.select_one("turbo-frame#games_pagination[src]")
+    candidates = ([frame] if frame else []) + list(soup.find_all("a", href=True))
+    for link in candidates:
+        href = link.get("src") or link.get("href", "")
+        if parse_qs(urlsplit(href).query).get("page") != [str(next_page)]:
             continue
         text = link.get_text(" ", strip=True).lower()
-        if "next" in text or link.find_parent("nav", class_="pagy"):
+        if link is frame or "next" in text or link.find_parent("nav", class_="pagy"):
             return href
     return None
+
+
+class BackloggdScrapeError(RuntimeError):
+    """A collection could not be read completely; never sync partial results."""
+
+
+def _collection_url(username: str, status: str) -> str:
+    return f"{BASE_URL}/u/{username}/games/{status}/by/added:desc/"
+
+
+class _CollectionReader:
+    """Read both legacy cards and v1.18 collections, verifying the total.
+
+    Infinite-scroll collections still accept ?page=N as full HTML pages.
+    Their lazy Turbo frame is only populated on page one, so the displayed
+    total, rather than the presence of a Next link, determines completion.
+    Count game identities before deduplicating titles (distinct games can
+    share a title).
+    """
+
+    def __init__(self):
+        self.games: dict[str, str] = {}
+        self.expected: int | None = None
+
+    @property
+    def titles(self) -> list[str]:
+        return list(dict.fromkeys(self.games.values()))
+
+    def read_page(self, html: str, page: int) -> bool:
+        soup = BeautifulSoup(html, "lxml")
+        header = soup.select_one('[data-controller~="user-games"]')
+        count = (
+            re.search(r"Showing\s+([\d,]+)\s+games?", header.get_text(" ", strip=True))
+            if header else None
+        )
+        if not count and (header or self.expected is not None or soup.select_one("#user_games .game-cover")):
+            raise BackloggdScrapeError("Backloggd collection is missing its total game count.")
+        if count:
+            expected = int(count[1].replace(",", ""))
+            if self.expected is not None and self.expected != expected:
+                raise BackloggdScrapeError("Backloggd collection changed during scraping; retry the sync.")
+            self.expected = expected
+        cards = soup.select("#user_games .game-cover[game_id], div.rating-hover")
+        before = len(self.games)
+        for card in cards:
+            title_el = card.select_one(".game-text-centered")
+            title = title_el.get_text(strip=True) if title_el else ""
+            if not title:
+                raise BackloggdScrapeError("Backloggd game card is missing its title.")
+            identity = card.get("game_id") or title
+            self.games[identity] = title
+        if self.expected is not None:
+            if len(self.games) == self.expected:
+                return False
+            if len(self.games) > self.expected or len(self.games) == before:
+                raise BackloggdScrapeError(
+                    f"Incomplete Backloggd collection: read {len(self.games)} of {self.expected} games."
+                )
+            return True
+        if not cards:
+            raise BackloggdScrapeError("Unrecognized Backloggd collection page; refusing to treat it as empty.")
+        has_next = bool(_find_next_page_href(soup, page + 1))
+        if has_next and len(self.games) == before:
+            raise BackloggdScrapeError("Backloggd pagination repeated without making progress.")
+        return has_next
 
 
 def _is_challenge_page(html: str) -> bool:
@@ -61,9 +127,8 @@ def get_backloggd_games(username: str, status: str) -> list[str]:
 
     Status can be: wishlist, played, playing, backlog
     """
-    url = f"{BASE_URL}/u/{username}/games/added:desc/type:{status}/"
-    games: list[str] = []
-    seen_titles: set[str] = set()
+    url = _collection_url(username, status)
+    collection = _CollectionReader()
     page = 1
 
     with httpx.Client(
@@ -83,7 +148,7 @@ def get_backloggd_games(username: str, status: str) -> list[str]:
                         f"Backloggd user '{username}' not found or has no {status} games. "
                         f"Check the username and ensure your profile is public."
                     )
-                break
+                raise BackloggdScrapeError(f"Backloggd page {page} returned 404 before completion.")
 
             # Backloggd sometimes rejects the httpx user-agent outright (403)
             # or rate-limits (429) instead of serving the Bunny Shield challenge
@@ -102,38 +167,11 @@ def get_backloggd_games(username: str, status: str) -> list[str]:
                     f"{status} page {page}. httpx cannot solve it — "
                     f"use the Playwright-based scraper instead."
                 )
-            soup = BeautifulSoup(resp.text, "lxml")
-
-            # Game cards are in div.rating-hover containers
-            cards = soup.select("div.rating-hover")
-            if not cards:
-                if page == 1:
-                    log.info("No %s games found for user '%s'", status, username)
-                break
-
-            new_titles: list[str] = []
-            for card in cards:
-                # Title is in div.game-text-centered
-                title_el = card.select_one("div.game-text-centered")
-                if title_el:
-                    title = title_el.get_text(strip=True)
-                    if title:
-                        new_titles.append(title)
-
-            # Backloggd can duplicate cards across page boundaries. Track fresh
-            # titles both to avoid duplicate sync work and to stop safely if an
-            # out-of-range page ever repeats the previous page.
-            fresh_titles = [title for title in new_titles if title not in seen_titles]
-            if not fresh_titles:
-                break
-            games.extend(fresh_titles)
-            seen_titles.update(fresh_titles)
-
-            if not _find_next_page_href(soup, page + 1):
+            if not collection.read_page(resp.text, page):
                 break
 
             page += 1
             time.sleep(PAGE_DELAY)
 
-    log.info("Found %d %s games for '%s'", len(games), status, username)
-    return games
+    log.info("Found %d %s games for '%s'", len(collection.titles), status, username)
+    return collection.titles

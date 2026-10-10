@@ -143,3 +143,54 @@ async def test_set_wishlist_state_ignores_unrelated_search_results_on_add():
     assert result == "added"
     assert page.posted_game_ids == ["300"]
     assert f"{BASE_URL}/games/banquet/" not in page.visited_urls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "partial", "http", "challenge"])
+async def test_scrape_games_reads_complete_server_pages_and_closes_context(monkeypatch, failure):
+    from unittest.mock import AsyncMock
+    from urllib.parse import parse_qs, urlsplit
+    from glsa.backloggd import BackloggdScrapeError
+    from glsa.backloggd_browser import scrape_games
+    from tests.test_backloggd import collection_page, _ANUBIS_CHALLENGE_HTML
+
+    pages = {
+        1: collection_page(3, (1, "First"), next_page=2),
+        2: collection_page(3, (2, "Second")),
+        3: collection_page(3, (3, "Last")),
+    }
+    if failure == "partial":
+        pages[2] = collection_page(3, (1, "First"))
+    if failure == "challenge":
+        pages[2] = _ANUBIS_CHALLENGE_HTML
+    page = AsyncMock()
+    visits = []
+
+    async def goto(url, timeout):
+        visits.append(url)
+        number = int(parse_qs(urlsplit(url).query).get("page", [1])[0])
+        response = AsyncMock()
+        response.status = 503 if failure == "http" and number == 2 else 200
+        response.text.return_value = pages[number]
+        return response
+
+    page.goto.side_effect = goto
+    # Live DOM may contain other batches appended by Turbo; only the raw
+    # navigation response has a stable page boundary.
+    page.content.side_effect = AssertionError("Do not read dynamically appended DOM cards")
+    context = AsyncMock()
+    context.new_page.return_value = page
+    pw = AsyncMock()
+    monkeypatch.setattr("glsa.backloggd_browser._launch_context", AsyncMock(return_value=(pw, context)))
+    monkeypatch.setattr("glsa.backloggd_browser._is_logged_in", AsyncMock(return_value=True))
+
+    if failure:
+        with pytest.raises(BackloggdScrapeError):
+            await scrape_games("unused", "test", "", ["wishlist"])
+    else:
+        assert await scrape_games("unused", "test", "", ["wishlist"]) == {
+            "wishlist": ["First", "Second", "Last"]
+        }
+        assert visits[-1].endswith("?page=3")
+    context.close.assert_awaited_once()
+    pw.stop.assert_awaited_once()

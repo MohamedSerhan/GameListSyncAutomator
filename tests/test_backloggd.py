@@ -76,8 +76,8 @@ def test_get_backloggd_games_follows_current_next_button_pagination(monkeypatch)
 
     assert games == ["First page game", "Second page game"]
     assert calls == [
-        ("https://backloggd.com/u/test/games/added:desc/type:wishlist/", {}),
-        ("https://backloggd.com/u/test/games/added:desc/type:wishlist/", {"page": 2}),
+        ("https://backloggd.com/u/test/games/wishlist/by/added:desc/", {}),
+        ("https://backloggd.com/u/test/games/wishlist/by/added:desc/", {"page": 2}),
     ]
 
 
@@ -103,3 +103,77 @@ def test_get_backloggd_games_raises_on_anubis_challenge_page(monkeypatch):
 
     with pytest.raises(BackloggdChallengeError):
         get_backloggd_games("test", "wishlist")
+
+
+# v1.18 page structure: lazy Turbo pagination only has a src on page one.
+def collection_page(total, *games, next_page=None):
+    cards = "".join(
+        f'<div class="card game-cover" game_id="{game_id}">'
+        f'<div class="game-text-centered">{title}</div></div>'
+        for game_id, title in games
+    )
+    src = f' src="/u/test/games/wishlist/?format=turbo_stream&amp;page={next_page}"' if next_page else ""
+    return (
+        f'<div data-controller="user-games"><p>Showing {total} games</p></div>'
+        f'<div id="user_games">{cards}</div>'
+        f'<turbo-frame id="games_pagination" loading="lazy"{src}>'
+        '<div class="game-cover empty-card"></div></turbo-frame>'
+    )
+
+
+def test_infinite_collection_reads_all_batches_without_next_links(monkeypatch):
+    calls = []
+    pages = {
+        1: collection_page(4, (1, "First"), (2, "Same title"), next_page=2),
+        2: collection_page(4, (3, "Same title")),
+        3: collection_page(4, (4, "Last")),
+    }
+    monkeypatch.setattr("glsa.backloggd.httpx.Client", lambda **kw: FakeClient(pages, calls))
+    monkeypatch.setattr("glsa.backloggd.time.sleep", lambda _: None)
+    assert get_backloggd_games("test", "wishlist") == ["First", "Same title", "Last"]
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("last_page", [
+    collection_page(3),
+    collection_page(3, (1, "First")),
+    collection_page(2, (2, "Second")),
+    "<html><title>Server error</title></html>",
+])
+def test_partial_collection_is_rejected(monkeypatch, last_page):
+    from glsa.backloggd import BackloggdScrapeError
+    pages = {1: collection_page(3, (1, "First")), 2: last_page}
+    monkeypatch.setattr("glsa.backloggd.httpx.Client", lambda **kw: FakeClient(pages, []))
+    monkeypatch.setattr("glsa.backloggd.time.sleep", lambda _: None)
+    with pytest.raises(BackloggdScrapeError):
+        get_backloggd_games("test", "wishlist")
+
+
+def test_verified_empty_collection(monkeypatch):
+    monkeypatch.setattr("glsa.backloggd.httpx.Client", lambda **kw: FakeClient({1: collection_page(0)}, []))
+    assert get_backloggd_games("test", "wishlist") == []
+
+
+def test_unknown_page_is_not_an_empty_collection(monkeypatch):
+    from glsa.backloggd import BackloggdScrapeError
+    monkeypatch.setattr("glsa.backloggd.httpx.Client", lambda **kw: FakeClient({1: "<html>Unexpected markup</html>"}, []))
+    with pytest.raises(BackloggdScrapeError):
+        get_backloggd_games("test", "wishlist")
+
+
+def test_next_page_number_is_exact_and_supports_turbo():
+    from bs4 import BeautifulSoup
+    from glsa.backloggd import _find_next_page_href
+    assert _find_next_page_href(BeautifulSoup(_page("Game", next_href="?page=20"), "lxml"), 2) is None
+    assert _find_next_page_href(BeautifulSoup(collection_page(2, (1, "Game"), next_page=2), "lxml"), 2).endswith("page=2")
+
+
+@pytest.mark.parametrize("html", [
+    collection_page(1, (1, "Game")).replace("Showing 1 games", "New count format"),
+    collection_page(1, (1, "Game")).replace('class="game-text-centered"', 'class="renamed-title"'),
+    collection_page(1, (1, "One"), (2, "Two")),
+])
+def test_changed_markup_or_inconsistent_total_fails_closed(html):
+    from glsa.backloggd import BackloggdScrapeError, _CollectionReader
+    with pytest.raises(BackloggdScrapeError):
+        _CollectionReader().read_page(html, 1)

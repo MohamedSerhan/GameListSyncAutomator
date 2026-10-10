@@ -8,11 +8,10 @@ import asyncio
 import logging
 from pathlib import Path
 
-from bs4 import BeautifulSoup
 from playwright.async_api import BrowserContext, Page, async_playwright
 from rapidfuzz import fuzz
 
-from .backloggd import _find_next_page_href
+from .backloggd import BackloggdScrapeError, _CollectionReader, _collection_url, _is_challenge_page
 from .matcher import _normalize
 
 log = logging.getLogger(__name__)
@@ -167,49 +166,31 @@ async def scrape_games(
             await _login(page, username, password)
 
         for status in statuses:
+            collection = _CollectionReader()
             page_num = 1
-            seen_titles: set[str] = set()
             while True:
-                url = f"{BASE_URL}/u/{username}/games/added:desc/type:{status}/"
+                url = _collection_url(username, status)
                 if page_num > 1:
                     url += f"?page={page_num}"
-                await page.goto(url, timeout=PAGE_TIMEOUT_MS)
+                response = await page.goto(url, timeout=PAGE_TIMEOUT_MS)
                 await _wait_for_challenge_clear(page)
                 await page.wait_for_load_state("domcontentloaded")
-
-                cards = await page.query_selector_all("div.rating-hover")
-                if not cards:
-                    break
-
-                new_titles: list[str] = []
-                for card in cards:
-                    title_el = await card.query_selector("div.game-text-centered")
-                    if not title_el:
-                        continue
-                    title = (await title_el.inner_text()).strip()
-                    if title:
-                        new_titles.append(title)
-
-                # Backloggd clamps out-of-range page numbers to the last real
-                # page (so ?page=999 returns the same cards as ?page=8).
-                # Detect this by checking whether the current page contains
-                # any titles we haven't already seen — if every title is a
-                # duplicate, we've wrapped and should stop.
-                fresh = [t for t in new_titles if t not in seen_titles]
-                if not fresh:
-                    break
-                results[status].extend(fresh)
-                seen_titles.update(fresh)
-
-                # Primary termination: does the page expose a link to
-                # page_num+1? The static HTTP scraper and Playwright fallback
-                # share this parser so both old nav.pagy markup and the current
-                # generic Next button keep working.
-                html = await page.content()
-                soup = BeautifulSoup(html, "lxml")
-                if not _find_next_page_href(soup, page_num + 1):
+                if response is None or response.status >= 400:
+                    raise BackloggdScrapeError(f"Failed to load Backloggd {status} page {page_num}.")
+                # Parse the server response, before Turbo can append lazy-loaded
+                # cards and mix two page boundaries in the live DOM.
+                html = await response.text()
+                if _is_challenge_page(html):
+                    response = await page.goto(url, timeout=PAGE_TIMEOUT_MS)
+                    if response is None or response.status >= 400:
+                        raise BackloggdScrapeError("Failed to reload Backloggd after its challenge.")
+                    html = await response.text()
+                    if _is_challenge_page(html):
+                        raise BackloggdScrapeError("Backloggd challenge did not clear.")
+                if not collection.read_page(html, page_num):
                     break
                 page_num += 1
+            results[status] = collection.titles
 
             log.info(
                 "Scraped %d %s games for '%s' via Playwright",
