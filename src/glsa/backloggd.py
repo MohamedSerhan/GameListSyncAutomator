@@ -82,7 +82,19 @@ class _CollectionReader:
             re.search(r"Showing\s+([\d,]+)\s+games?", header.get_text(" ", strip=True))
             if header else None
         )
-        if not count and (header or self.expected is not None or soup.select_one("#user_games .game-cover")):
+        # v1.18.5 omits the total and serves explicit numbered pages.
+        if not count and header and self.expected is None and not soup.select_one("turbo-frame#games_pagination"):
+            cards = soup.select("#user_games .game-cover[game_id]")
+            pager = soup.select_one("nav.pagy")
+            current = pager.select_one('[aria-current="page"]') if pager else None
+            if pager and (not current or current.get_text(strip=True) != str(page)):
+                raise BackloggdScrapeError("Unexpected Backloggd page number.")
+            short_page = page == 1 and 0 < len(cards) < 40
+            if not cards or not (pager or short_page):
+                raise BackloggdScrapeError("Backloggd collection is missing its total game count.")
+            if any(card.get("game_id") in self.games for card in cards):
+                raise BackloggdScrapeError("Backloggd pagination repeated a game.")
+        elif not count and (header or self.expected is not None or soup.select_one("#user_games .game-cover")):
             raise BackloggdScrapeError("Backloggd collection is missing its total game count.")
         if count:
             expected = int(count[1].replace(",", ""))

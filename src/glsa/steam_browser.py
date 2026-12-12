@@ -152,7 +152,9 @@ async def _fetch_current_wishlist_ids(
         data = await resp.json()
     except Exception:
         return None
-    wishlist = data.get("rgWishlist") or []
+    if not isinstance(data, dict) or not isinstance(data.get("rgWishlist"), list):
+        return None
+    wishlist = data["rgWishlist"]
     try:
         return {int(x) for x in wishlist}
     except (TypeError, ValueError):
@@ -171,6 +173,8 @@ async def add_to_wishlist(
     pw, context = await _launch_context(browser_data_dir, headless=True)
     succeeded: list[int] = []
     try:
+        if not await _is_logged_in(context):
+            raise RuntimeError("Steam session expired. Run `glsa login steam` to sign in again.")
         session_id = await _get_session_id(context)
         if not session_id:
             log.warning(
@@ -281,6 +285,8 @@ async def remove_from_wishlist(
     pw, context = await _launch_context(browser_data_dir, headless=True)
     succeeded: list[int] = []
     try:
+        if not await _is_logged_in(context):
+            raise RuntimeError("Steam session expired. Run `glsa login steam` to sign in again.")
         session_id = await _get_session_id(context)
         if not session_id:
             log.warning(
@@ -291,16 +297,14 @@ async def remove_from_wishlist(
         # Pre-fetch wishlist so we can short-circuit apps already absent.
         # Steam's remove API returns success:false when the app isn't there,
         # which would otherwise look like a failure.
-        current_wishlist: set[int] = set()
+        current_wishlist = None
         if session_id:
-            fetched = await _fetch_current_wishlist_ids(context, session_id)
-            if fetched is not None:
-                current_wishlist = fetched
+            current_wishlist = await _fetch_current_wishlist_ids(context, session_id)
 
         page = await context.new_page()
         for app_id in app_ids:
             try:
-                if current_wishlist and app_id not in current_wishlist:
+                if current_wishlist is not None and app_id not in current_wishlist:
                     log.info("App %d already not on wishlist, skipping", app_id)
                     succeeded.append(app_id)
                     await asyncio.sleep(delay)

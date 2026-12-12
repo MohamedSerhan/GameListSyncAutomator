@@ -198,6 +198,14 @@ def compute_sync_plan(config: Config, interactive: bool = True, snapshot: Snapsh
             done_matches, overrides, config.data_dir
         )
 
+    else:
+        # Unattended runs cannot ask which duplicate title is correct.
+        # Preserve it as unmatched rather than selecting an arbitrary app ID.
+        for match in wishlist_matches + done_matches:
+            if match.ambiguous and not match.override:
+                match.matched = False
+                log.warning("Ambiguous Steam match for %s; configure an override.", match.backloggd_name)
+
     done_app_ids = {
         m.steam_app_id for m in done_matches if m.matched and m.steam_app_id
     }
@@ -212,11 +220,11 @@ def compute_sync_plan(config: Config, interactive: bool = True, snapshot: Snapsh
             plan.unmatched.append(m)
         elif m.steam_app_id in steam_wishlist_ids:
             plan.already_synced.append(m)
-        elif m.steam_app_id in snapshot_ids and m.steam_app_id not in steam_wishlist_ids:
+        elif m.steam_app_id in snapshot_ids:
             # Was synced before, now missing from Steam → user removed from Steam
             entry = snapshot.synced_games[m.steam_app_id]
             plan.to_remove_from_backloggd.append(MatchResult(
-                backloggd_name=entry.backloggd_name,
+                backloggd_name=m.backloggd_name,
                 steam_app_id=m.steam_app_id,
                 steam_name=entry.steam_name,
                 score=100,
@@ -271,7 +279,7 @@ def compute_sync_plan(config: Config, interactive: bool = True, snapshot: Snapsh
                 (fuzz.token_sort_ratio(steam_name_normalized, bg_name) for bg_name in all_backloggd_names_list),
                 default=0
             )
-            if best_match_score >= 80:
+            if app_id not in snapshot_ids and best_match_score >= 80:
                 continue
 
             # Check snapshot: if this game was previously synced, it was deleted from Backloggd
@@ -535,14 +543,11 @@ def execute_sync_plan(
         if m.steam_app_id and m.steam_app_id in added:
             added_to_steam[m.steam_app_id] = (m.steam_name or "", m.backloggd_name)
 
-    added_to_backloggd: dict[int, tuple[str, str]] = {}
-    # Will be populated by the caller if backloggd sync adds games
-
     new_snapshot = build_snapshot_after_sync(
         previous=snapshot,
         already_synced_ids=already_synced_ids,
         added_to_steam=added_to_steam,
-        added_to_backloggd=added_to_backloggd,
+        added_to_backloggd={},
         removed_from_steam=set(removed),
         removed_from_backloggd={
             m.steam_app_id for m in plan.to_remove_from_backloggd
@@ -552,4 +557,14 @@ def execute_sync_plan(
     save_snapshot(config.data_dir, new_snapshot)
     console.print(f"[dim]Snapshot saved ({len(new_snapshot.synced_games)} games tracked)[/]")
 
+    failures = (set(add_ids) - set(added)) | (set(all_steam_remove_ids) - set(removed))
+    bg_failures = (
+        {m.backloggd_name for m in plan.to_remove_from_backloggd} - set(backloggd_removed_names)
+        if backloggd_sync and not no_remove else set()
+    )
+    if failures or bg_failures:
+        raise click.ClickException(
+            f"Sync incomplete: {len(failures)} Steam and {len(bg_failures)} Backloggd changes failed. "
+            "Successful changes were saved; failed changes will be retried next run."
+        )
     console.print("\n[bold green]Sync complete![/]")

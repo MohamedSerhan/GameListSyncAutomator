@@ -115,7 +115,7 @@ glsa schedule --time 22:00 # Change the run time
 glsa unschedule            # Remove the scheduled task
 ```
 
-View logs in Windows Task Scheduler or check `~/.glsa/sync.log`.
+Check `~/.glsa/sync.log` for timestamped run output and exit codes. The task uses a windowless launcher and UTF-8 output; failed mutations return a nonzero result instead of reporting success.
 
 ## How It Works
 
@@ -185,7 +185,17 @@ The game isn't on Steam, or the fuzzy matching score is below the threshold (def
 
 ### Sessions expired
 
-Rerun `glsa login steam` or `glsa login backloggd` to refresh.
+Scheduled runs check both sessions before syncing. If Steam has signed out, a Windows
+sign-in prompt appears: click OK, sign in in the browser (including Steam QR login),
+and the sync resumes automatically. Backloggd first tries to restore its session
+using your encrypted credentials; if that fails, it prompts for manual sign-in too.
+Healthy runs stay in the background.
+
+The prompt waits up to 10 minutes; the sign-in window waits up to 5 minutes. Cancel
+or timeout skips this run with a failure recorded in `~/.glsa/sync.log`; the next
+daily run tries again. These prompts require you to be logged into Windows.
+
+You can also run `glsa login steam` or `glsa login backloggd` manually.
 
 ## Development
 

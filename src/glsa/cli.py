@@ -11,7 +11,7 @@ from rich.logging import RichHandler
 from .config import DEFAULT_DATA_DIR, load_config
 from .overrides import load_keep_list, load_overrides, save_keep_list, save_overrides
 from .secure_config import config_exists, encrypt_config, get_config_path
-from .snapshot import load_snapshot, save_snapshot, Snapshot
+from .snapshot import load_snapshot, save_snapshot
 from .steam_browser import ensure_steam_login
 from .sync import compute_sync_plan, display_sync_plan, execute_sync_plan
 
@@ -19,7 +19,11 @@ console = Console()
 
 
 def _setup_logging(verbose: bool) -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and not stream.isatty() and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     level = logging.DEBUG if verbose else logging.INFO
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.basicConfig(
         level=level,
         format="%(message)s",
@@ -179,7 +183,7 @@ def sync(dry_run: bool, no_remove: bool, no_propagate: bool, force: bool, with_b
     snapshot = None if no_propagate else load_snapshot(config.data_dir)
     if snapshot:
         console.print(f"[dim]Loaded snapshot ({len(snapshot.synced_games)} games tracked)[/]")
-    plan = compute_sync_plan(config, snapshot=snapshot)
+    plan = compute_sync_plan(config, interactive=not force, snapshot=snapshot)
     display_sync_plan(plan)
 
     has_steam_changes = bool(plan.to_add or plan.to_remove or plan.to_remove_propagated)
@@ -222,7 +226,6 @@ def sync(dry_run: bool, no_remove: bool, no_propagate: bool, force: bool, with_b
 def _sync_backloggd_from_plan(plan, config) -> None:
     """Execute the Steam → Backloggd half of a sync using an already-computed plan."""
     from .backloggd_browser import search_and_add_to_wishlist
-    from .sync import SyncPlan
 
     game_names = [m.steam_name for m in plan.steam_only if m.steam_name]
     console.print(f"\n[bold]Adding {len(game_names)} Steam-only games to Backloggd...[/]")
@@ -236,6 +239,8 @@ def _sync_backloggd_from_plan(plan, config) -> None:
         )
     )
     console.print(f"[green]Successfully added {len(added)}/{len(game_names)} games to Backloggd[/]")
+    if len(added) < len(game_names):
+        raise click.ClickException("Some Backloggd additions failed; see the run log. They will be retried.")
 
 
 @main.command(name="sync-backloggd")

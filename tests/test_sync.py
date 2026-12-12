@@ -1,5 +1,5 @@
 """Tests for glsa.sync - sync plan computation logic."""
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -638,3 +638,41 @@ class TestBackloggdEmptyGuard:
             snapshot=None,
         )
         assert plan.to_remove_propagated == []
+
+
+def test_tracked_deletion_not_hidden_by_similar_unrelated_title():
+    snap = _make_snapshot({2239150: ("Thronefall", "Thronefall")})
+    plan = _run_plan(
+        wishlist_names=["Throne Fall"],
+        steam_wishlist={2239150: "Thronefall", 999: "Throne Fall"},
+        steam_apps=_apps(("Thronefall", 2239150), ("Throne Fall", 999)),
+        snapshot=snap,
+    )
+    assert [m.steam_app_id for m in plan.to_remove_propagated] == [2239150]
+
+
+def test_failed_steam_removal_reports_failure_and_retains_snapshot(tmp_path):
+    from glsa.sync import execute_sync_plan
+    from glsa.matcher import MatchResult
+    from glsa.snapshot import load_snapshot
+    import click
+    snap = _make_snapshot({2239150: ("Thronefall", "Thronefall")})
+    plan = SyncPlan(to_remove=[MatchResult("Thronefall", 2239150, "Thronefall", 100, True)])
+    cfg = _make_config(data_dir=str(tmp_path))
+    with patch(f"{_PATCH}.remove_from_wishlist", new=AsyncMock(return_value=[])):
+        with pytest.raises(click.ClickException, match="Sync incomplete"):
+            execute_sync_plan(plan, cfg, snapshot=snap)
+    assert 2239150 in load_snapshot(str(tmp_path)).synced_games
+
+
+def test_unattended_ambiguous_title_is_not_added_or_deleted():
+    snap = _make_snapshot({123: ("Duplicate", "Duplicate")})
+    plan = _run_plan(
+        wishlist_names=["Duplicate"],
+        steam_wishlist={123: "Duplicate"},
+        steam_apps={"Duplicate": [123, 456]},
+        snapshot=snap,
+    )
+    assert not plan.to_add
+    assert not plan.to_remove_propagated
+    assert [m.backloggd_name for m in plan.unmatched] == ["Duplicate"]

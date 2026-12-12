@@ -8,7 +8,7 @@ import asyncio
 import logging
 from pathlib import Path
 
-from playwright.async_api import BrowserContext, Page, async_playwright
+from playwright.async_api import BrowserContext, Page, async_playwright, TimeoutError as PlaywrightTimeoutError
 from rapidfuzz import fuzz
 
 from .backloggd import BackloggdScrapeError, _CollectionReader, _collection_url, _is_challenge_page
@@ -17,7 +17,7 @@ from .matcher import _normalize
 log = logging.getLogger(__name__)
 
 BASE_URL = "https://backloggd.com"
-LOGIN_URL = f"{BASE_URL}/users/sign_in"
+LOGIN_URL = f"{BASE_URL}/login/"
 LOGIN_TIMEOUT_MS = 300_000  # 5 minutes for manual login
 PAGE_TIMEOUT_MS = 30_000
 
@@ -31,7 +31,7 @@ SLUG_MATCH_THRESHOLD = 80
 
 
 async def _launch_context(
-    browser_data_dir: str, headless: bool = True
+    browser_data_dir: str, headless: bool = True, visible: bool = False
 ) -> tuple:
     """Launch a persistent browser context. Returns (playwright, context)."""
     Path(browser_data_dir).mkdir(parents=True, exist_ok=True)
@@ -39,6 +39,7 @@ async def _launch_context(
     context = await pw.chromium.launch_persistent_context(
         user_data_dir=browser_data_dir,
         headless=headless,
+        args=["--window-position=-32000,-32000", "--disable-background-timer-throttling", "--disable-renderer-backgrounding"] if not headless and not visible else [],
         viewport={"width": 1280, "height": 720},
     )
     return pw, context
@@ -46,7 +47,7 @@ async def _launch_context(
 
 async def _is_logged_in(page: Page) -> bool:
     """Check if the user is logged into Backloggd by checking the current page."""
-    sign_in_link = await page.query_selector("a[href='/users/sign_in']")
+    sign_in_link = await page.query_selector("a[href='/login/'], a[href='/users/sign_in']")
     return sign_in_link is None
 
 
@@ -64,11 +65,11 @@ async def _login(
         remember = await page.query_selector("#user_remember_me")
         if remember and not await remember.is_checked():
             await remember.check()
-        await page.click("button[type='submit'][name='commit']")
+        await page.click("#log-in-btn, button[type='submit'][name='commit']")
 
         try:
             await page.wait_for_url(
-                lambda url: "/users/sign_in" not in url,
+                lambda url: "/users/sign_in" not in url and "/login" not in url,
                 timeout=PAGE_TIMEOUT_MS,
             )
         except Exception:
@@ -79,7 +80,7 @@ async def _login(
     else:
         log.info("Please log into Backloggd in the browser window...")
         await page.wait_for_url(
-            lambda url: "/users/sign_in" not in url,
+            lambda url: "/users/sign_in" not in url and "/login" not in url,
             timeout=LOGIN_TIMEOUT_MS,
         )
         log.info("Backloggd login successful!")
@@ -143,7 +144,7 @@ async def scrape_games(
       - blocks headless Chromium (fingerprint-detected; challenge never clears)
       - lets headful Chromium through (PoW clears in ~5s)
 
-    So this runs headful. A browser window briefly appears for each sync.
+    So this runs headful with its window off-screen from startup.
     The `--headless=new` Chromium mode and Playwright's `context.request`
     HTTP client were both tested and still get challenge-blocked.
 
@@ -390,8 +391,13 @@ async def _find_game_page_hrefs(page: Page, game_name: str) -> list[str]:
     search_url = f"{BASE_URL}/search/games/{game_name}/"
     await page.goto(search_url, timeout=PAGE_TIMEOUT_MS)
     await _wait_for_challenge_clear(page)
-    await page.wait_for_load_state("networkidle")
+    await page.wait_for_load_state("domcontentloaded")
 
+    # Results are inserted asynchronously after the search shell loads.
+    try:
+        await page.wait_for_function("""() => document.querySelector("#search-results a[href*='/games/']") !== null""", timeout=10000)
+    except PlaywrightTimeoutError:
+        return []
     game_links = await page.query_selector_all("a[href*='/games/']")
     game_hrefs: list[str] = []
     for link in game_links:
@@ -430,24 +436,21 @@ async def _set_wishlist_state(
 
     game_id_to_toggle = None
     saw_not_on_wishlist = False
-    saw_missing_state = False
     for game_href in game_hrefs:
         await page.goto(f"{BASE_URL}{game_href}", timeout=PAGE_TIMEOUT_MS)
         await _wait_for_challenge_clear(page)
-        await page.wait_for_load_state("networkidle")
+        await page.wait_for_load_state("domcontentloaded")
 
         # game_id and current state both live on div.wishlist-btn-container:
         #   - `game_id` attribute holds the numeric id
         #   - `btn-play-fill` class is present iff the game is on the wishlist
         container = await page.query_selector("div.wishlist-btn-container")
         if not container:
-            saw_missing_state = True
             continue
 
         game_id = await container.get_attribute("game_id")
         container_cls = await container.get_attribute("class") or ""
         if not game_id:
-            saw_missing_state = True
             continue
 
         currently_on = "btn-play-fill" in container_cls
@@ -466,8 +469,6 @@ async def _set_wishlist_state(
     if not game_id_to_toggle:
         if saw_not_on_wishlist:
             return "not_on_wishlist"
-        if saw_missing_state:
-            return "no_state"
         return "no_state"
 
     # POST /log/ toggles the wishlist state. Browser context cookies (session,

@@ -1,37 +1,11 @@
 """Windows Task Scheduler integration for automated daily sync."""
 
-import logging
 import subprocess
 import sys
 from pathlib import Path
-
-log = logging.getLogger(__name__)
+from xml.sax.saxutils import escape
 
 TASK_NAME = "GLSA_DailySyncBackloggdToSteam"
-
-
-def _get_glsa_path() -> str:
-    """Get the path to the glsa executable."""
-    # The glsa.exe is in the same directory as python.exe in the venv
-    venv_scripts = Path(sys.executable).parent
-    glsa_exe = venv_scripts / "glsa.exe"
-    if glsa_exe.exists():
-        return str(glsa_exe)
-    # Fallback: run as python module
-    return f'"{sys.executable}" -m glsa'
-
-
-def _build_batch_script() -> Path:
-    """Create a batch script that runs both syncs. Returns the script path."""
-    glsa = _get_glsa_path()
-    script_path = Path.home() / ".glsa" / "sync.bat"
-    script_path.parent.mkdir(parents=True, exist_ok=True)
-    script_path.write_text(
-        f'@echo off\r\n'
-        f'{glsa} sync --force --with-backloggd\r\n',
-        encoding="utf-8",
-    )
-    return script_path
 
 
 def create_scheduled_task(time: str = "09:00") -> tuple[bool, str]:
@@ -43,7 +17,9 @@ def create_scheduled_task(time: str = "09:00") -> tuple[bool, str]:
     Returns:
         (success, message) tuple.
     """
-    script_path = _build_batch_script()
+    data_dir = Path.home() / ".glsa"
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    runner = Path(__file__).with_name("scheduled_run.py")
 
     # Build task XML for full control over settings
     xml = f"""<?xml version="1.0" encoding="UTF-16"?>
@@ -80,13 +56,15 @@ def create_scheduled_task(time: str = "09:00") -> tuple[bool, str]:
   </Settings>
   <Actions>
     <Exec>
-      <Command>{script_path}</Command>
+      <Command>{escape(str(pythonw))}</Command>
+      <Arguments>&quot;{escape(str(runner))}&quot;</Arguments>
+      <WorkingDirectory>{escape(str(data_dir))}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>"""
 
     # Write XML to temp file
-    xml_path = Path.home() / ".glsa" / "task.xml"
+    xml_path = data_dir / "task.xml"
     xml_path.parent.mkdir(parents=True, exist_ok=True)
     xml_path.write_text(xml, encoding="utf-16")
 

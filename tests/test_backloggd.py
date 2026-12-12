@@ -177,3 +177,16 @@ def test_changed_markup_or_inconsistent_total_fails_closed(html):
     from glsa.backloggd import BackloggdScrapeError, _CollectionReader
     with pytest.raises(BackloggdScrapeError):
         _CollectionReader().read_page(html, 1)
+
+
+def test_numbered_pages_without_totals():
+    from glsa.backloggd import _CollectionReader
+    def page(n, next_link):
+        return (f'<div data-controller="user-games"></div><div id="user_games">'
+                f'<div class="game-cover" game_id="{n}"><div class="game-text-centered">'
+                f'Game {n}</div></div></div><nav class="pagy">'
+                f'<a aria-current="page">{n}</a>{next_link}</nav>')
+    reader = _CollectionReader()
+    assert reader.read_page(page(1, '<a href="?page=2">Next</a>'), 1)
+    assert not reader.read_page(page(2, ''), 2)
+    assert reader.titles == ["Game 1", "Game 2"]
